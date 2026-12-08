@@ -1,0 +1,81 @@
+# Python bytecode and environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+
+# Test, type-check, and build caches
+.pytest_cache/
+.mypy_cache/
+.pytype/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Editors and operating-system files
+.vscode/
+.idea/
+.ipynb_checkpoints/
+.jupyter/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+
+# Large model and archive artifacts
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.tflite
+*.safetensors
+*.engine
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.pdf
+
+# Local datasets, checkpoints, and generated pipeline output
+/01_raw_pdfs/*
+!/01_raw_pdfs/.gitkeep
+/02_crops_165pdfs_pool/
+/02_crops_from_pdfs/
+/02_gold_dataset/
+/03_fonts/
+/04_checkpoints/
+/05_pipeline_v2_outputs/
+/06_v7_candidate_crops/
+/07_v8_candidate_crops/
+/08_corpus_165_crops/
+/09_v8_targeted_crops/
+/10_v8_numeric_area_crops/
+/11_v8_padded_crops/
+/synthetic_satbara_crops/
+
+# Private reference records and generated outputs
+/demo_system/demo_reference.bak.csv
+/demo_system/searched_outputs/*
+!/demo_system/searched_outputs/.gitkeep
+/demo_system/_backup_before_demo/
+/demo_system/_page_png_cache/
