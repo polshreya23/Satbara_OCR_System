@@ -1,9 +1,13 @@
 import json
+import os
 import re
+from collections.abc import Mapping
+from io import StringIO
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,11 +41,26 @@ FILTER_DEFAULTS = {
 }
 
 
-def load_reference() -> pd.DataFrame:
-    if not REF_CSV.is_file():
-        raise FileNotFoundError(f"Reference CSV not found: {REF_CSV}")
+def load_reference(secrets=None, environment=None) -> pd.DataFrame:
+    secrets = _load_secrets() if secrets is None else secrets
+    environment = os.environ if environment is None else environment
+    data_secrets = _secret_section(secrets, "data")
+    reference_csv = data_secrets.get("reference_csv")
+    if reference_csv:
+        if not isinstance(reference_csv, str):
+            raise ValueError("The data.reference_csv secret must contain CSV text.")
+        frame = pd.read_csv(
+            StringIO(reference_csv), encoding="utf-8-sig", dtype=str
+        ).fillna("")
+    else:
+        reference_path = _reference_path(secrets, environment)
+        if not reference_path.is_file():
+            raise FileNotFoundError(
+                "Reference data is unavailable. Configure data.reference_csv in "
+                "Streamlit secrets or provide a local reference CSV."
+            )
+        frame = pd.read_csv(reference_path, encoding="utf-8-sig", dtype=str).fillna("")
 
-    frame = pd.read_csv(REF_CSV, encoding="utf-8-sig", dtype=str).fillna("")
     missing_columns = REQUIRED_COLUMNS.difference(frame.columns)
     if missing_columns:
         raise ValueError(
@@ -49,6 +68,76 @@ def load_reference() -> pd.DataFrame:
             + ", ".join(sorted(missing_columns))
         )
     return frame
+
+
+def _load_secrets():
+    try:
+        return dict(st.secrets)
+    except StreamlitSecretNotFoundError:
+        return {}
+
+
+def _secret_section(secrets, name: str) -> Mapping:
+    section = secrets.get(name, {})
+    return section if isinstance(section, Mapping) else {}
+
+
+def _reference_path(secrets, environment) -> Path:
+    data_secrets = _secret_section(secrets, "data")
+    configured_path = (
+        environment.get("SATBARA_REFERENCE_CSV")
+        or secrets.get("SATBARA_REFERENCE_CSV")
+        or data_secrets.get("reference_csv_path")
+    )
+    path = Path(configured_path).expanduser() if configured_path else REF_CSV
+    return path if path.is_absolute() else ROOT / path
+
+
+def credentials_for(role: str, secrets=None, environment=None) -> tuple[str, str]:
+    if role not in DEMO_CREDENTIALS:
+        raise ValueError(f"Unsupported login role: {role}")
+
+    secrets = _load_secrets() if secrets is None else secrets
+    environment = os.environ if environment is None else environment
+    auth_secrets = _secret_section(secrets, "auth")
+    prefix = role.upper()
+    default_email, default_password = DEMO_CREDENTIALS[role]
+    email = environment.get(f"{prefix}_LOGIN_EMAIL")
+    if email is None:
+        email = secrets.get(f"{prefix}_LOGIN_EMAIL")
+    if email is None:
+        email = auth_secrets.get(f"{role}_email")
+    if email is None:
+        email = default_email
+
+    password = environment.get(f"{prefix}_LOGIN_PASSWORD")
+    if password is None:
+        password = secrets.get(f"{prefix}_LOGIN_PASSWORD")
+    if password is None:
+        password = auth_secrets.get(f"{role}_password")
+    if password is None:
+        password = default_password
+    return str(email).strip(), str(password)
+
+
+def _private_reference_data_configured(secrets, environment) -> bool:
+    reference_csv = _secret_section(secrets, "data").get("reference_csv")
+    if reference_csv:
+        return True
+    return _reference_path(secrets, environment).resolve() != REF_CSV.resolve()
+
+
+def _custom_credentials_configured(secrets, environment) -> bool:
+    for role, defaults in DEMO_CREDENTIALS.items():
+        email, password = credentials_for(role, secrets, environment)
+        if (
+            not email
+            or not password
+            or email.casefold() == defaults[0].casefold()
+            or password == defaults[1]
+        ):
+            return False
+    return True
 
 
 def load_saved_outputs() -> tuple[pd.DataFrame, list[str]]:
@@ -414,7 +503,10 @@ def render_landing() -> None:
     with contact_col:
         st.markdown('<div id="contact" class="section-title">Contact</div>', unsafe_allow_html=True)
         st.write("For this local demonstration, contact your project administrator.")
-    st.caption("Demo credentials are displayed on each login screen.")
+    st.caption(
+        "Local demo credentials are documented in README.md. "
+        "Set Streamlit secrets before configuring private reference data."
+    )
 
 
 def render_login(role: str) -> None:
@@ -424,10 +516,10 @@ def render_login(role: str) -> None:
     st.markdown(f'<div class="eyebrow">{title}</div>', unsafe_allow_html=True)
     st.markdown('<div class="hero-title" style="font-size:2.4rem">Welcome back</div>', unsafe_allow_html=True)
     st.markdown('<div class="small-muted">Sign in with the credentials for your selected role.</div>', unsafe_allow_html=True)
-    spacer, form_col, _ = st.columns([1, 2, 1])
+    _, form_col, _ = st.columns([1, 2, 1])
     with form_col:
         with st.container(border=True):
-            email, password = DEMO_CREDENTIALS[role]
+            email, password = credentials_for(role)
             st.subheader(title)
             with st.form(key=f"{role}_login"):
                 entered_email = st.text_input("Email ID")
@@ -435,9 +527,17 @@ def render_login(role: str) -> None:
                 submitted = st.form_submit_button(
                     "Log in", type="primary", width="stretch"
                 )
-            st.info(f"**Demo credentials**  \nEmail ID: `{email}`  \nPassword: `{password}`")
             if submitted:
+                secrets = _load_secrets()
                 if (
+                    _private_reference_data_configured(secrets, os.environ)
+                    and not _custom_credentials_configured(secrets, os.environ)
+                ):
+                    st.error(
+                        "Private reference data requires custom User and Admin "
+                        "credentials in Streamlit secrets or environment variables."
+                    )
+                elif (
                     entered_email.strip().casefold() == email.casefold()
                     and entered_password == password
                 ):
@@ -452,10 +552,18 @@ def render_login(role: str) -> None:
                 st.rerun()
 
 
-def logout() -> None:
-    for key in ("role", "email", "screen"):
+def logout(role: str) -> None:
+    for key in (
+        "role",
+        "email",
+        "searched_documents",
+        "user_section",
+        "admin_section",
+        "admin_applied_filter",
+        *FILTER_DEFAULTS,
+    ):
         st.session_state.pop(key, None)
-    st.session_state["screen"] = "home"
+    st.session_state["screen"] = f"login_{role}"
 
 
 def render_dashboard_header(role: str) -> None:
@@ -472,7 +580,7 @@ def render_dashboard_header(role: str) -> None:
     if logout_col.button(
         "Logout", key=f"{role}_top_logout", type="primary", width="stretch"
     ):
-        logout()
+        logout(role)
         st.rerun()
 
 
@@ -505,7 +613,7 @@ def render_sidebar(role: str) -> str:
     sidebar.divider()
     sidebar.caption(st.session_state.get("email", DEMO_CREDENTIALS[role][0]))
     if sidebar.button("Logout", key=f"{role}_logout", width="stretch"):
-        logout()
+        logout(role)
         st.rerun()
     return current
 
@@ -597,8 +705,9 @@ def render_document_lookup(frame: pd.DataFrame, title: str) -> None:
             render_pdf_preview(uploaded_file)
 
 
-def render_user_dashboard(frame: pd.DataFrame, section: str) -> None:
+def render_user_dashboard(frame: pd.DataFrame | None, section: str) -> None:
     render_dashboard_header("user")
+    render_user_overview()
     if section == "My Documents":
         st.subheader("My Documents")
         documents = st.session_state.get("searched_documents", [])
@@ -613,8 +722,60 @@ def render_user_dashboard(frame: pd.DataFrame, section: str) -> None:
             unsafe_allow_html=True,
         )
         st.write("Role: User")
+    elif frame is None:
+        st.info(
+            "Reference data is unavailable. Configure data.reference_csv in "
+            "Streamlit secrets or provide a local reference CSV to enable lookup."
+        )
     else:
         render_document_lookup(frame, "Upload Satbara (7/12) Document")
+
+
+def render_user_overview() -> None:
+    with st.container(border=True):
+        st.subheader("Your session")
+        account, role = st.columns(2)
+        account.markdown(f"**Signed in as:** {st.session_state.get('email', '')}")
+        role.markdown("**Role:** User")
+        st.caption(
+            "Choose a PDF whose filename matches a reference record. The app "
+            "looks up that record; it does not run OCR on the uploaded file."
+        )
+
+    with st.expander("Satbara field guide and verification tips"):
+        field_col, verification_col = st.columns(2)
+        with field_col:
+            st.markdown(
+                "**Key 7/12 fields**\n"
+                "- **गाव / Village:** village named in the land record.\n"
+                "- **तालुका / Taluka:** administrative sub-district.\n"
+                "- **जिल्हा / District:** district where the land is recorded.\n"
+                "- **सर्व्हे / गट नंबर:** survey or group identifier for the parcel.\n"
+                "- **क्षेत्र / Area:** recorded parcel area and its units.\n"
+                "- **खातेदार / Account holder:** person or account listed in the record.\n"
+                "- **पीक / अधिकार नोंदी:** crop details and recorded rights/changes."
+            )
+        with verification_col:
+            st.markdown(
+                "**Before relying on a result**\n"
+                "- Compare names, survey numbers, digits, decimals, and units with the source.\n"
+                "- Review any `[UNVERIFIED]` text manually; OCR output is not an official record.\n"
+                "- Confirm that the PDF is the intended document before sharing an export."
+            )
+
+    with st.expander("OCR evaluation summary"):
+        metrics = st.columns(5)
+        metrics[0].metric("CER · validation n=30", "32.72%")
+        metrics[1].metric("WER · validation n=30", "77.78%")
+        metrics[2].metric("Exact Match", "Not reported")
+        metrics[3].metric("Field Extraction", "Not reported")
+        metrics[4].metric("Classification", "Not reported")
+        st.caption(
+            "The documented validation set contains 30 samples. Results for "
+            "50-, 100-, or 150-document sets and 70–75% accuracy figures are "
+            "not available in the project reports. CER/WER are error rates; "
+            "lower is better."
+        )
 
 
 def _admin_district_changed() -> None:
@@ -780,14 +941,15 @@ def render_admin_dashboard(section: str, lookup_frame: pd.DataFrame | None = Non
             render_document_lookup(lookup_frame, "Extract Satbara")
             frame, errors = load_saved_outputs()
         else:
-            st.error("Reference data is unavailable for document lookup.")
+            st.info("Reference data is unavailable for document lookup.")
     elif section == "Users":
         st.subheader("Demo Access")
+        user_email, _ = credentials_for("user")
+        admin_email, _ = credentials_for("admin")
         st.info(
-            f"User: `{DEMO_CREDENTIALS['user'][0]}` · Admin: "
-            f"`{DEMO_CREDENTIALS['admin'][0]}`"
+            f"User: `{user_email}` · Admin: `{admin_email}`"
         )
-        st.caption("This demo uses local role-based credentials; no external user store is configured.")
+        st.caption("Passwords are not displayed in the dashboard.")
     elif section == "Reports":
         st.subheader("Reference Data Report")
         status = frame.get("verification_status", pd.Series("", index=frame.index))
@@ -823,17 +985,24 @@ def main() -> None:
             unsafe_allow_html=True,
         )
         if role == "user":
-            try:
-                reference = load_reference()
-            except (OSError, pd.errors.ParserError, ValueError) as error:
-                st.error(f"Unable to load the reference data: {error}")
-                return
+            reference = None
+            if section == "Upload Document":
+                try:
+                    reference = load_reference()
+                except FileNotFoundError:
+                    pass
+                except (OSError, pd.errors.ParserError, ValueError) as error:
+                    st.error(f"Unable to load the reference data: {error}")
+                    return
             render_user_dashboard(reference, section)
         else:
+            render_dashboard_header("admin")
             lookup_reference = None
             if section == "Extract Satbara":
                 try:
                     lookup_reference = load_reference()
+                except FileNotFoundError:
+                    pass
                 except (OSError, pd.errors.ParserError, ValueError) as error:
                     st.error(f"Unable to load the reference data: {error}")
                     return

@@ -74,6 +74,7 @@ Desktop.ini
 /synthetic_satbara_crops/
 
 # Private reference records and generated outputs
+/demo_system/demo_reference.csv
 /demo_system/demo_reference.bak.csv
 /demo_system/searched_outputs/*
 !/demo_system/searched_outputs/.gitkeep
